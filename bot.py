@@ -11,12 +11,20 @@ from google import genai
 from google.genai import types
 
 # ==========================================
-# 기본 설정값 (필요 시 숫자만 바꿔서 튜닝 가능)
+# 기본 전략 & 자금 관리 설정값 (원하는 대로 튜닝 가능)
 # ==========================================
-SYMBOL = "BTC/USDT:USDT"         # CCXT 기준 WOO X 비트코인 무기한 선물 심볼
-RAW_WOO_SYMBOL = "PERP_BTC_USDT" # WOO X 원본 심볼 (파생 데이터 백업 조회용)
-MIN_CONFIDENCE = 75              # 알림 발송 최소 AI 신뢰도 점수 (0~100)
-MIN_RR = 1.8                     # 알림 발송 최소 손익비 (Risk:Reward)
+SYMBOL = "BTC/USDT:USDT"          # CCXT 기준 WOO X 비트코인 무기한 선물 심볼
+RAW_WOO_SYMBOL = "PERP_BTC_USDT"  # WOO X 원본 심볼 (파생 데이터 백업 조회용)
+MIN_CONFIDENCE = 75               # 알림 발송 최소 AI 신뢰도 점수 (0~100)
+MIN_RR = 1.8                      # 알림 발송 최소 손익비 (Risk:Reward)
+
+# 수익 극대화 자금 관리 세팅 (격리 마진 기준)
+BASE_MARGIN_PCT = 10.0            # 기본 투입 비중 (총 선물 시드의 10%)
+HIGH_CONF_MARGIN_PCT = 15.0       # A+ 타점(신뢰도 85점 이상) 투입 비중 (15%)
+RISK_PER_TRADE_PCT = 2.0          # 1회 손절 시 총 시드 대비 목표 손실 한도 (2.0%)
+MAX_LEVERAGE = 15                 # 청산·수수료 방어용 최대 레버리지 상한
+FEE_BUFFER_PCT = 0.1              # 왕복 수수료 및 슬리피지 여유치 (0.1%)
+
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-4-hydrogen")
 TEST_MODE = os.environ.get("TEST_MODE", "false").lower() == "true"
 
@@ -36,7 +44,7 @@ def calc_indicators(ohlcv: list) -> pd.DataFrame:
     df["ema50"] = df["close"].ewm(span=50, adjust=False).mean()
     df["ema200"] = df["close"].ewm(span=200, adjust=False).mean()
 
-    # 2. 모멘텀 지표: RSI (14) - Wilder 방식
+    # 2. 모멘텀 지표: RSI (14)
     delta = df["close"].diff()
     gain = delta.clip(lower=0)
     loss = -delta.clip(upper=0)
@@ -116,7 +124,6 @@ def fetch_woox_derivatives(exchange: ccxt.Exchange) -> dict:
         "mark_price": None,
     }
 
-    # 1차 시도: CCXT 통합 메서드
     try:
         fr = exchange.fetch_funding_rate(SYMBOL)
         if fr and fr.get("fundingRate") is not None:
@@ -133,7 +140,6 @@ def fetch_woox_derivatives(exchange: ccxt.Exchange) -> dict:
     except Exception as e:
         print(f"[참고] CCXT OI 조회 실패(백업 시도): {e}")
 
-    # 2차 백업: WOO X 공식 공개 REST API 직접 호출
     if info["funding_rate_pct"] is None or info["open_interest_btc"] is None:
         try:
             resp = requests.get("https://api.woox.io/v3/public/futures", timeout=10)
@@ -157,8 +163,8 @@ def fetch_woox_derivatives(exchange: ccxt.Exchange) -> dict:
 
 def summarize_tf(df: pd.DataFrame, name: str) -> dict:
     """확정된 직전 캔들(iloc[-2])과 그 이전 캔들(iloc[-3]) 지표 요약"""
-    c = df.iloc[-2]  # 방금 마감된 확정 캔들 (리페인팅 방지)
-    p = df.iloc[-3]  # 2봉 전 캔들
+    c = df.iloc[-2]
+    p = df.iloc[-3]
 
     if c["close"] > c["ema20"] > c["ema50"]:
         trend = "강한 상승(정배열)"
@@ -169,7 +175,6 @@ def summarize_tf(df: pd.DataFrame, name: str) -> dict:
     else:
         trend = "완만한 하락/반등"
 
-    # 최근 20봉 고점/저점 (주요 단기 매물대 참고)
     recent_high = round(float(df["high"].iloc[-21:-1].max()), 1)
     recent_low = round(float(df["low"].iloc[-21:-1].min()), 1)
 
@@ -202,17 +207,15 @@ def summarize_tf(df: pd.DataFrame, name: str) -> dict:
 
 
 def check_stage1_triggers(df15: pd.DataFrame, df1h: pd.DataFrame) -> list:
-    """1단계 로컬 고속 필터: AI 정밀 분석을 호출할 만한 유의미한 이벤트 검출"""
+    """1단계 로컬 고속 필터: 유의미한 진입 이벤트 검출"""
     c15, p15 = df15.iloc[-2], df15.iloc[-3]
     c1h = df1h.iloc[-2]
     triggers = []
 
-    # 1시간봉 추세 방향 확인
     bull_1h = c1h["close"] > c1h["ema50"] and c1h["ema20"] > c1h["ema50"]
     bear_1h = c1h["close"] < c1h["ema50"] and c1h["ema20"] < c1h["ema50"]
     trending_1h = c1h["adx"] >= 18
 
-    # 조건 1: 상위 추세 방향 + 15분봉 EMA20/VWAP 눌림목 타점
     dist_ema20 = abs(c15["close"] - c15["ema20"]) / c15["close"] * 100
     dist_vwap = abs(c15["close"] - c15["vwap"]) / c15["close"] * 100
     near_support_res = (dist_ema20 <= 0.35) or (dist_vwap <= 0.35)
@@ -225,7 +228,6 @@ def check_stage1_triggers(df15: pd.DataFrame, df1h: pd.DataFrame) -> list:
         if c15["macd_hist"] < p15["macd_hist"] or c15["close"] < c15["open"]:
             triggers.append("하락 추세 중 EMA20/VWAP 되돌림 저항 확인")
 
-    # 조건 2: 거래량 급증 + 변동성 돌파
     candle_body = abs(c15["close"] - c15["open"])
     if c15["vol_ratio"] >= 1.5 and (
         c15["close"] > c15["bb_upper"]
@@ -234,13 +236,11 @@ def check_stage1_triggers(df15: pd.DataFrame, df1h: pd.DataFrame) -> list:
     ):
         triggers.append(f"거래량 급증({c15['vol_ratio']:.2f}배) 동반 변동성 돌파")
 
-    # 조건 3: RSI 과매수 / 과매도 극단 구간
     if c15["rsi"] <= 32:
         triggers.append(f"15분봉 RSI 과매도 구간 진입({c15['rsi']:.1f})")
     elif c15["rsi"] >= 68:
         triggers.append(f"15분봉 RSI 과매수 구간 진입({c15['rsi']:.1f})")
 
-    # 조건 4: 15분봉 MACD 0선/시그널 반전 + 거래량 유입
     macd_bull_flip = p15["macd_hist"] < 0 and c15["macd_hist"] > 0
     macd_bear_flip = p15["macd_hist"] > 0 and c15["macd_hist"] < 0
     if (macd_bull_flip or macd_bear_flip) and c15["vol_ratio"] >= 1.2:
@@ -251,18 +251,22 @@ def check_stage1_triggers(df15: pd.DataFrame, df1h: pd.DataFrame) -> list:
 
 
 def analyze_with_gemini(market_snapshot: dict) -> dict:
-    """2단계 Gemini API 정밀 MTF 분석 (JSON 구조화 출력)"""
+    """2단계 Gemini API 정밀 MTF 분석 + 1·2차 익절 비중 산출"""
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 
     prompt = f"""
 당신은 비트코인 무기한 선물 전문 퀀트 트레이더입니다.
-아래 제공된 WOO X 거래소의 멀티 타임프레임(4시간봉, 1시간봉, 15분봉) 확정 지표와 파생 데이터를 객관적으로 교차 검증하여 데이 트레이딩 타점을 판단하세요.
+아래 제공된 WOO X 거래소의 멀티 타임프레임(4시간봉, 1시간봉, 15분봉) 확정 지표와 파생 데이터를 객관적으로 교차 검증하여 데이 트레이딩 타점과 분할 익절 비중을 판단하세요.
 
 [분석 원칙]
-1. 추세 순행 우선: 4시간봉과 1시간봉의 추세(EMA 배열, ADX)가 같은 방향일 때 높은 점수를 주고, 역추세 진입은 매우 보수적으로(신뢰도 65점 이하) 평가하세요.
+1. 추세 순행 우선: 4시간봉과 1시간봉의 추세(EMA 배열, ADX)가 같은 방향일 때 높은 점수를 주고, 역추세 진입은 보수적으로(신뢰도 65점 이하) 평가하세요.
 2. 횡보장 주의: 1시간봉 ADX가 20 미만이면 휩쏘 위험이 크므로 보수적으로 WAIT를 권장하세요.
-3. 손절(SL)과 익절(TP) 설계: 반드시 15분봉 ATR(14), 최근 20봉 고점/저점, EMA/VWAP를 기준으로 구체적인 가격을 제시하고, 손익비(risk_reward)가 1.8 이상 나오지 않는 애매한 자리는 WAIT로 판단하세요.
-4. 펀딩비가 극단적으로 치우쳐 있으면 반대 스퀴즈 리스크를 언급하세요.
+3. 손절(SL)과 익절(TP) 설계: 반드시 15분봉 ATR(14), 최근 20봉 고점/저점, EMA/VWAP를 기준으로 구체적인 가격 숫자를 제시하고, 손익비(risk_reward)가 1.8 이상 나오지 않는 자리는 WAIT로 판단하세요.
+4. 1차·2차 익절 비중(tp1_weight_pct, tp2_weight_pct) 산출 기준 (합계 반드시 100):
+   - 4h·1h 추세 완벽 일치 + 1h ADX >= 25 강한 추세: 1차 30~40% / 2차 60~70% (추세 수익 극대화)
+   - 일반적인 추세장 (1h ADX 20~25): 1차 50% / 2차 50%
+   - 약한 추세(ADX < 20), 역추세 반등, 또는 1차 목표가 부근 강한 저항·지지 존재: 1차 60~70% / 2차 30~40% (수익 조기 확보)
+5. WAIT 신호라도 테스트 참고용으로 현재가 기준 가상의 핵심 지지/저항 가격(entry_price, stop_loss_price, tp1_price, tp2_price)을 숫자로 채워주세요.
 
 [실시간 시장 데이터]
 {json.dumps(market_snapshot, ensure_ascii=False, indent=2)}
@@ -271,11 +275,18 @@ def analyze_with_gemini(market_snapshot: dict) -> dict:
 {{
   "signal": "LONG 또는 SHORT 또는 WAIT",
   "confidence": 0에서 100 사이의 정수,
-  "market_regime": "현재 장세 한 줄 요약 (예: 1시간·4시간 상승 추세 속 15분 눌림목)",
-  "entry_zone": "추천 진입 가격대 (예: 94,200 ~ 94,450)",
-  "stop_loss": "손절가 숫자 및 근거 (예: 93,650 / 15m ATR 1.5배 하단)",
-  "take_profit_1": "1차 익절가 (예: 95,400)",
-  "take_profit_2": "2차 익절가 (예: 96,200)",
+  "market_regime": "현재 장세 한 줄 요약",
+  "entry_zone": "추천 진입 가격대 문자열 (예: 94,200 ~ 94,450)",
+  "entry_price": 94300.0,
+  "stop_loss": "손절가 및 근거 문자열 (예: 93,100 / 15m ATR 1.5배 하단)",
+  "stop_loss_price": 93100.0,
+  "take_profit_1": "1차 익절가 및 근거 (예: 95,800 / 전고점 저항)",
+  "tp1_price": 95800.0,
+  "take_profit_2": "2차 익절가 및 근거 (예: 97,200 / 4h 상단 채널)",
+  "tp2_price": 97200.0,
+  "tp1_weight_pct": 50,
+  "tp2_weight_pct": 50,
+  "tp_split_reason": "해당 1·2차 익절 비중을 추천한 이유 1줄",
   "risk_reward": 2.1,
   "reasons": ["핵심 진입 근거 1", "핵심 진입 근거 2", "핵심 진입 근거 3"],
   "invalidation_risk": "이 시나리오가 틀렸다고 판단할 핵심 리스크 요인 1줄"
@@ -292,6 +303,63 @@ def analyze_with_gemini(market_snapshot: dict) -> dict:
     )
 
     return json.loads(response.text)
+
+
+def calc_position_sizing(live_price: float, result: dict) -> dict:
+    """손절폭(SL 거리) 기반으로 총 시드 리스크 2% 이내 최적 비중·레버리지 자동 역산"""
+    conf = int(result.get("confidence", 0) or 0)
+    margin_pct = HIGH_CONF_MARGIN_PCT if conf >= 85 else BASE_MARGIN_PCT
+
+    # 익절 비중 안전 보정 (합계 100% 보장)
+    try:
+        tp1_w = int(result.get("tp1_weight_pct", 50))
+    except (TypeError, ValueError):
+        tp1_w = 50
+    tp1_w = max(20, min(80, tp1_w))
+    tp2_w = 100 - tp1_w
+
+    # 가격 숫자 추출 및 안전 검증
+    def safe_float(val, default):
+        try:
+            v = float(val)
+            return v if v > 0 else default
+        except (TypeError, ValueError):
+            return default
+
+    entry_p = safe_float(result.get("entry_price"), live_price)
+    sl_p = safe_float(result.get("stop_loss_price"), 0.0)
+    tp1_p = safe_float(result.get("tp1_price"), 0.0)
+    tp2_p = safe_float(result.get("tp2_price"), 0.0)
+
+    if sl_p > 0 and abs(entry_p - sl_p) > 0:
+        sl_dist_pct = abs(entry_p - sl_p) / entry_p * 100
+        effective_sl_pct = sl_dist_pct + FEE_BUFFER_PCT
+        raw_lev = RISK_PER_TRADE_PCT / ((margin_pct / 100.0) * effective_sl_pct)
+        rec_lev = max(1, min(MAX_LEVERAGE, int(raw_lev)))
+        est_loss_seed_pct = round((margin_pct / 100.0) * rec_lev * effective_sl_pct, 2)
+    else:
+        sl_dist_pct = None
+        rec_lev = 5
+        est_loss_seed_pct = None
+
+    # 1·2차 익절 비중 반영 가중평균 예상 수익률 (총 시드 대비)
+    est_profit_seed_pct = None
+    if tp1_p > 0 and tp2_p > 0 and sl_dist_pct is not None:
+        tp1_dist = abs(tp1_p - entry_p) / entry_p * 100
+        tp2_dist = abs(tp2_p - entry_p) / entry_p * 100
+        weighted_tp_pct = (tp1_dist * tp1_w + tp2_dist * tp2_w) / 100.0
+        net_tp_pct = max(0.0, weighted_tp_pct - FEE_BUFFER_PCT)
+        est_profit_seed_pct = round((margin_pct / 100.0) * rec_lev * net_tp_pct, 2)
+
+    return {
+        "margin_pct": margin_pct,
+        "leverage": rec_lev,
+        "sl_dist_pct": round(sl_dist_pct, 2) if sl_dist_pct is not None else None,
+        "est_loss_seed_pct": est_loss_seed_pct,
+        "est_profit_seed_pct": est_profit_seed_pct,
+        "tp1_w": tp1_w,
+        "tp2_w": tp2_w,
+    }
 
 
 def send_telegram(message: str) -> None:
@@ -314,8 +382,10 @@ def send_telegram(message: str) -> None:
     print("[성공] 텔레그램 알림 발송 완료")
 
 
-def format_telegram_message(snapshot: dict, result: dict, is_test: bool) -> str:
-    """가독성 높은 텔레그램 리포트 생성"""
+def format_telegram_message(
+    snapshot: dict, result: dict, sizing: dict, is_test: bool
+) -> str:
+    """익절 비중 + 동적 레버리지 포함 텔레그램 리포트 생성"""
     signal = str(result.get("signal", "WAIT")).upper()
     emoji = {"LONG": "🟢", "SHORT": "🔴", "WAIT": "⚪"}.get(signal, "⚪")
     header_tag = "[테스트 실행] " if is_test else ""
@@ -342,6 +412,17 @@ def format_telegram_message(snapshot: dict, result: dict, is_test: bool) -> str:
         else "조회 불가"
     )
 
+    sl_dist_text = (
+        f"손절폭 {sizing['sl_dist_pct']}%" if sizing["sl_dist_pct"] is not None else "산출 불가"
+    )
+    risk_reward_seed_text = (
+        f"손절 시 총시드 -{sizing['est_loss_seed_pct']}% / 완익 시 +{sizing['est_profit_seed_pct']}%"
+        if sizing["est_loss_seed_pct"] is not None and sizing["est_profit_seed_pct"] is not None
+        else f"목표 손실 한도: 총시드 -{RISK_PER_TRADE_PCT}%"
+    )
+
+    grade_tag = "A+ 타점" if conf >= 85 else "표준 타점"
+
     return (
         f"{emoji} <b>{header_tag}WOO X BTC 선물 MTF 분석: {html.escape(signal)}</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
@@ -351,11 +432,17 @@ def format_telegram_message(snapshot: dict, result: dict, is_test: bool) -> str:
         f"📊 장세: {html.escape(str(result.get('market_regime', '-')))}\n"
         f"⚡ 감지 이벤트: {html.escape(triggers_text)}\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"📌 <b>매매 시나리오</b>\n"
+        f"💼 <b>추천 비중 &amp; 레버리지 (격리 마진)</b>\n"
+        f"• 진입 비중: <b>{sizing['margin_pct']:.0f}%</b> ({grade_tag})\n"
+        f"• 추천 레버리지: <b>{sizing['leverage']}배</b> ({sl_dist_text} 기준 역산)\n"
+        f"• 예상 영향: {risk_reward_seed_text}\n\n"
+        f"📌 <b>매매 시나리오 &amp; 분할 익절</b>\n"
         f"• 진입 구간: <code>{html.escape(str(result.get('entry_zone', '-')))}</code>\n"
         f"• 손절가(SL): <code>{html.escape(str(result.get('stop_loss', '-')))}</code>\n"
-        f"• 1차 익절(TP1): <code>{html.escape(str(result.get('take_profit_1', '-')))}</code>\n"
-        f"• 2차 익절(TP2): <code>{html.escape(str(result.get('take_profit_2', '-')))}</code>\n\n"
+        f"• 1차 익절(<b>{sizing['tp1_w']}% 청산</b>): <code>{html.escape(str(result.get('take_profit_1', '-')))}</code>\n"
+        f"• 2차 익절(<b>{sizing['tp2_w']}% 청산</b>): <code>{html.escape(str(result.get('take_profit_2', '-')))}</code>\n"
+        f"• 비중 근거: {html.escape(str(result.get('tp_split_reason', '-')))}\n"
+        f"💡 <i>1차 익절 체결 즉시 남은 물량의 손절가(SL)를 진입가(본절)로 이동하세요.</i>\n\n"
         f"🔎 <b>핵심 근거</b>\n"
         f"{reasons_lines}\n\n"
         f"⚠️ <b>주의/무효화 조건</b>\n"
@@ -369,7 +456,6 @@ def format_telegram_message(snapshot: dict, result: dict, is_test: bool) -> str:
 def main():
     print(f"=== WOO X BTC MTF 알림 봇 시작 (TEST_MODE={TEST_MODE}) ===")
 
-    # 1. WOO X 공개 시세 수집 (API 키 불필요)
     exchange = ccxt.woo({"enableRateLimit": True})
     exchange.load_markets()
 
@@ -384,7 +470,6 @@ def main():
     live_price = round(float(df15.iloc[-1]["close"]), 1)
     print(f"[시세 확인] 현재가: ${live_price:,.1f}")
 
-    # 2. 1단계 필터 검사
     triggers = check_stage1_triggers(df15, df1h)
     print(f"[1단계 필터 결과] 감지 이벤트: {triggers}")
 
@@ -392,7 +477,6 @@ def main():
         print("[종료] 유의미한 진입 이벤트 없음 → AI 호출 및 알림 생략")
         return
 
-    # 3. WOO X 파생 데이터(펀딩비, OI) 및 MTF 요약 구성
     derivatives = fetch_woox_derivatives(exchange)
     snapshot = {
         "exchange": "WOO X",
@@ -405,16 +489,14 @@ def main():
         "tf_15m": summarize_tf(df15, "15m"),
     }
 
-    # 4. 2단계 Gemini AI 정밀 분석
     print(f"[2단계 분석] Gemini ({GEMINI_MODEL}) 호출 중...")
     result = analyze_with_gemini(snapshot)
     print(f"[AI 결과] {json.dumps(result, ensure_ascii=False)}")
 
     signal = str(result.get("signal", "WAIT")).upper()
-    confidence = int(result.get("confidence", 0))
+    confidence = int(result.get("confidence", 0) or 0)
     rr = float(result.get("risk_reward", 0) or 0)
 
-    # 5. 최종 컷라인 통과 시(또는 테스트 모드 시) 텔레그램 발송
     should_notify = TEST_MODE or (
         signal in ("LONG", "SHORT")
         and confidence >= MIN_CONFIDENCE
@@ -422,7 +504,8 @@ def main():
     )
 
     if should_notify:
-        msg = format_telegram_message(snapshot, result, is_test=TEST_MODE)
+        sizing = calc_position_sizing(live_price, result)
+        msg = format_telegram_message(snapshot, result, sizing, is_test=TEST_MODE)
         send_telegram(msg)
     else:
         print(
